@@ -38,7 +38,8 @@ tools/instabox-build.sh
 它做四件事：
 
 1. `git bundle` 把当前分支同步过去，并在盒子上 `git reset --hard`，所以本地删除 / 改名的文件在盒子上也会消失（第一次跑时盒子上没有仓库，会自动 `git init`）；
-2. `instabox push --all` 推未提交改动（含未跟踪但不被 ignore 的文件）；
+2. 把未提交改动（tracked 的修改 + 未被 ignore 的未跟踪文件）打成 tar 铺到 `/data/workspace/agentping`
+   （不能用 `instabox push` 推目录：它会按本地目录名套一层，本地 clone 名一变就同步错位置）；
 3. 盒子上跑 `gradle :app:testDebugUnitTest assembleRelease`；
 4. 把 `app/build/outputs/apk/release/app-release.apk` 拉回来覆盖本地同名文件。
 
@@ -60,12 +61,20 @@ git bundle create /tmp/agentping-sync.bundle "refs/heads/$BRANCH"
 instabox cp /tmp/agentping-sync.bundle ib:/tmp/agentping-sync.bundle
 instabox ssh ib -- "cd /data/workspace/agentping && { [ -d .git ] || git init -q; } && git fetch -q -f /tmp/agentping-sync.bundle 'refs/heads/$BRANCH:refs/instabox/sync' && git reset -q --hard refs/instabox/sync"
 
-# 未提交改动（含未跟踪但不被 ignore 的文件）；--all 不能省，否则未跟踪文件不上去
-instabox push ib . /data/workspace --all
+# 未提交改动（tracked 的修改 + 未被 ignore 的未跟踪文件）
+# 注意不要用 `instabox push ib . /data/workspace`：push 会按本地目录名套一层
+# （clone 到别的目录名就落到别的路径），构建继续用 git reset 后的已提交代码。
+{ git ls-files -z --cached --others --exclude-standard; } > /tmp/agentping-files.z
+tar --no-xattrs --no-fflags -czf /tmp/agentping-src.tgz --null -T /tmp/agentping-files.z
+instabox cp /tmp/agentping-src.tgz ib:/tmp/agentping-src.tgz
+instabox ssh ib -- "cd /data/workspace/agentping && tar -xzf /tmp/agentping-src.tgz && rm -f /tmp/agentping-src.tgz"
+
+# 本地删掉的 tracked 文件
+git ls-files -z --deleted > /tmp/agentping-deleted.z
+[ -s /tmp/agentping-deleted.z ] && instabox cp /tmp/agentping-deleted.z ib:/tmp/agentping-deleted.z && instabox ssh ib -- "cd /data/workspace/agentping && xargs -0 -r rm -f < /tmp/agentping-deleted.z; rm -f /tmp/agentping-deleted.z"
 ```
 
-`instabox push` 从 git 仓库推送目录时只发 tracked 文件，`--all` 再加未跟踪但不被 ignore 的文件；
-`.git`、`.gradle`、`build/`、`local.properties`、`*.keystore` 一律不上传（签名和 `local.properties` 只在搭建盒子时拷过一次）。
+`.git`、`.gradle`、`build/`、`local.properties`、`*.keystore` 一律不上传（git ls-files 本来就不含它们；签名和 `local.properties` 只在搭建盒子时拷过一次）。
 
 ## 下载 APK
 
