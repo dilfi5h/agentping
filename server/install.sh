@@ -61,6 +61,9 @@ if [ ! -f /etc/agentping.conf ]; then
   echo "!! Create /etc/agentping.conf manually (chmod 600):"
   echo "   AGENTPING_URL=https://ntfy.example.com"
   echo "   AGENTPING_TOKEN=<publish token>"
+  echo "   # or a Feishu group bot instead of ntfy:"
+  echo "   # AGENTPING_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"
+  echo "   # AGENTPING_FEISHU_SECRET=<signature secret>"
   echo "   # optional: see etc-agentping.conf.example"
 fi
 

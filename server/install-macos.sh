@@ -79,6 +79,10 @@ if [ ! -f "$CONF" ]; then
   cat > "$CONF" <<'EOF'
 AGENTPING_URL=https://ntfy.example.com
 AGENTPING_TOKEN=tk_replace_with_publish_token
+# Feishu group bot (alternative to ntfy — either one is enough)
+# AGENTPING_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx
+# AGENTPING_FEISHU_SECRET=xxxxxxxxxxxxxxxxxxxxxx
+# AGENTPING_SINKS=ntfy,feishu
 EOF
   chmod 600 "$CONF" 2>/dev/null || true
   if [ -n "$HOST_OVERRIDE" ]; then

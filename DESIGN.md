@@ -120,6 +120,31 @@ curl -m 2 -s -o /dev/null \
 - **tags (ntfy emoji)**: `robot` always; per state: finished=`white_check_mark`, failed=`x`, waiting=`hourglass_flowing_sand` (started isn't published, no tag)
 - **2s timeout** (`PUBLISH_TIMEOUT_SEC` in the helper; the old 5s curl contract is gone), silent failure — a hook must never stall the agent
 
+### 3.3.1 Second Sink: Feishu Group Bot (shipped 2026-12-08)
+
+Why: the App's delivery depends on a self-maintained WebSocket in a foreground service, which
+OriginOS/vivo kills at will (dataSync FGS timeout + ROM background management). A Feishu group
+custom bot hands the last mile to the Feishu client, whose offline messages ride the vendor push
+channels — so the phone needs **no** AgentPing app, no ntfy, and no background service.
+
+- **Independent sink, not a transport replacement.** `_publish_fields` writes `ntfy` and/or `feishu`;
+  `_sink_plan()` resolves which from config. `AGENTPING_SINKS` pins it (`ntfy` / `feishu` / `ntfy,feishu`);
+  with no explicit value every *configured* sink is used, so existing ntfy-only installs are unchanged
+- **Config**: `AGENTPING_FEISHU_WEBHOOK` (+ `AGENTPING_FEISHU_SECRET` when signature verification is on).
+  A custom bot is webhook-only: no App ID/Secret, no `tenant_access_token`, no tenant approval —
+  and therefore none of the `21001 Access denied due to platform policy` that personal/豆包 tenants
+  hit when they try to call the OpenAPI
+- **Payload**: a schema-2.0 message card, built by `_feishu_card(fields)` from the same §3.2 payload.
+  `state` → header colour `finished`=green / `waiting`=orange / `failed`=red / `started`=grey; body is
+  host/agent/session meta, `task` (bold), `detail` (clipped to 600), `dur` formatted
+- **Signature**: `sign = Base64(HMAC-SHA256(key = "<ts>\n<secret>", msg = ""))`, `timestamp` in seconds
+  and within one hour. Feishu answers HTTP 200 for business errors, so `_post_feishu` checks `code == 0`
+- **Failure isolation**: a failed sink logs one stderr line and returns; the other sink and the agent's
+  exit code are never affected. `PUBLISH_TIMEOUT_SEC` semantics unchanged (3s for Feishu)
+- **TLS**: `open.feishu.cn` sends its self-signed root in the chain, which OpenSSL 3.x rejects
+  (`SELF_SIGNED_CERT_IN_CHAIN`). The helper's existing `_build_tls_context()` CA fallback covers it;
+  curl/SecureTransport tolerates it, plain `urllib` without a CA bundle does not
+
 ### 3.4 App Subscription Protocol (ntfy JSON stream)
 
 - Connect: `WSS ntfy.871116.xyz/agentping-all/ws?since=<last_id>` (**the App subscribes only to the catch-all topic `agentping-all`**, see §3.3 double-write)

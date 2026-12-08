@@ -33,7 +33,7 @@ done
 
 [ -n "$STATE" ] || { echo "agent-notify: missing state" >&2; exit 0; }
 case "$STATE" in started|finished|failed|waiting) ;; *) echo "agent-notify: bad state '$STATE'" >&2; exit 0 ;; esac
-if [ -z "$AGENTPING_URL" ] || [ -z "$AGENTPING_TOKEN" ]; then
+if [ -z "$AGENTPING_URL" ] || [ -z "$AGENTPING_TOKEN" ] || [ -z "$AGENTPING_FEISHU_WEBHOOK" ]; then
   if [ -f /etc/agentping.conf ]; then
     . /etc/agentping.conf
   elif [ -f "$HOME/.agentping.conf" ]; then
@@ -41,9 +41,16 @@ if [ -z "$AGENTPING_URL" ] || [ -z "$AGENTPING_TOKEN" ]; then
   fi
 fi
 # started still needs the python helper (local timestamp for later dur) even without creds.
+# Two independent sinks: ntfy (URL+TOKEN) and a Feishu group webhook. Either is enough.
 if [ "$STATE" != "started" ]; then
-  [ -n "$AGENTPING_URL" ]   || { echo "agent-notify: no AGENTPING_URL" >&2; exit 0; }
-  [ -n "$AGENTPING_TOKEN" ] || { echo "agent-notify: no AGENTPING_TOKEN" >&2; exit 0; }
+  HAVE_NTFY=0
+  if [ -n "$AGENTPING_URL" ] && [ -n "$AGENTPING_TOKEN" ]; then HAVE_NTFY=1; fi
+  HAVE_FEISHU=0
+  if [ -n "$AGENTPING_FEISHU_WEBHOOK" ]; then HAVE_FEISHU=1; fi
+  if [ "$HAVE_NTFY" = 0 ] && [ "$HAVE_FEISHU" = 0 ]; then
+    echo "agent-notify: no sink configured (need AGENTPING_URL+TOKEN or AGENTPING_FEISHU_WEBHOOK)" >&2
+    exit 0
+  fi
 fi
 
 case "$STATE" in
@@ -64,11 +71,20 @@ if [ -z "$BODY_PY" ]; then
 fi
 [ -f "$BODY_PY" ] || { echo "agent-notify: missing $BODY_PY" >&2; exit 0; }
 
-export AGENTPING_URL AGENTPING_TOKEN
+export AGENTPING_URL AGENTPING_TOKEN AGENTPING_SINKS
+export AGENTPING_FEISHU_WEBHOOK AGENTPING_FEISHU_SECRET
 [ -n "${AGENTPING_DEBOUNCE_SEC+x}" ] && export AGENTPING_DEBOUNCE_SEC
 
-AP_AGENT="$AGENT" AP_HOST="$HOST" AP_STATE="$STATE" \
-AP_TASK="$TASK" AP_DETAIL="$DETAIL" AP_SESSION="$SESSION" AP_DUR="$DUR" \
-AP_TAGS="$TAGS" AP_PRIO="$PRIO_N" AP_TOPIC_HOST="agentping-${HOST}" \
-python "$BODY_PY" >/dev/null 2>&1 || true
+# AGENTPING_DEBUG=1 keeps the helper's stderr (sink failures are silent by design).
+if [ -n "${AGENTPING_DEBUG:-}" ]; then
+  AP_AGENT="$AGENT" AP_HOST="$HOST" AP_STATE="$STATE" \
+  AP_TASK="$TASK" AP_DETAIL="$DETAIL" AP_SESSION="$SESSION" AP_DUR="$DUR" \
+  AP_TAGS="$TAGS" AP_PRIO="$PRIO_N" AP_TOPIC_HOST="agentping-${HOST}" \
+  python "$BODY_PY" || true
+else
+  AP_AGENT="$AGENT" AP_HOST="$HOST" AP_STATE="$STATE" \
+  AP_TASK="$TASK" AP_DETAIL="$DETAIL" AP_SESSION="$SESSION" AP_DUR="$DUR" \
+  AP_TAGS="$TAGS" AP_PRIO="$PRIO_N" AP_TOPIC_HOST="agentping-${HOST}" \
+  python "$BODY_PY" >/dev/null 2>&1 || true
+fi
 exit 0

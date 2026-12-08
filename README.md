@@ -6,7 +6,8 @@ When an agent on your server starts a task, your phone receives status cards in 
 **Read-only, battery-friendly, zero-intrusion** — parallel to and independent of [PiPilot](https://github.com/dilfi5h) (control), with no shared code.
 
 ```
-agent(hook) → agent-notify → ntfy → AgentPing App
+agent(hook) → agent-notify ─┬→ ntfy → AgentPing App
+                            └→ Feishu group bot
 ```
 
 ## Status
@@ -65,7 +66,20 @@ Note: hooks may still call `started`, but **the reporter doesn't publish it by d
 
 ## Server side
 
-Prerequisite: a working ntfy (auth enabled, read/write tokens separated; write access restricted to `agentping-*`).
+Prerequisite: **at least one delivery sink** — either a working ntfy (auth enabled, read/write tokens separated; write access restricted to `agentping-*`) **or** a Feishu group custom-bot webhook. Both can run at once.
+
+### Delivery sinks
+
+| Sink | Config | Needs |
+|---|---|---|
+| `ntfy` | `AGENTPING_URL` + `AGENTPING_TOKEN` | self-hosted ntfy, AgentPing app on the phone |
+| `feishu` | `AGENTPING_FEISHU_WEBHOOK` (+ `AGENTPING_FEISHU_SECRET`) | only a Feishu group with a custom bot |
+
+`feishu` sends the same event as a message card (`finished` green / `waiting` orange / `failed` red) straight to the group. The phone is woken by the **Feishu client's own** push channel, so nothing has to run on the phone: no AgentPing app, no ntfy, no foreground service to be killed by the ROM.
+
+By default **every configured sink is used**. Pin it with `AGENTPING_SINKS=ntfy`, `feishu`, or `ntfy,feishu`. A sink that fails is logged to stderr and never affects the other sink or the agent's exit code.
+
+Setting up the bot: group → 设置 → 群机器人 → 添加机器人 → 自定义机器人 → copy the webhook. Enable **signature verification** and put the secret in `AGENTPING_FEISHU_SECRET`. On the phone, turn on 消息提醒 / 横幅 for that group, otherwise Feishu delivers it silently.
 
 The install scripts are per-platform — **don't mix them**:
 

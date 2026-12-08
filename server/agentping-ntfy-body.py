@@ -343,33 +343,197 @@ def _post(url, token, data, topic):
             raise urllib.error.HTTPError(url, int(code), "http=%s" % code, resp.headers, None)
 
 
-def _publish_fields(fields, tags, prio, url, token, host_topic):
-    agent = fields.get("agent", "shell")
-    host = fields.get("host", "unknown")
-    state = fields.get("state", "finished")
-    msg = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
-    title = "[%s] %s %s" % (host, agent, LABELS.get(state, state))
-    payloads = []
-    for topic in (host_topic, "agentping-all"):
-        body = {
-            "topic": topic,
-            "title": title,
-            "message": msg,
-            "tags": tags,
-            "priority": prio,
-            "markdown": False,
-        }
-        data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        payloads.append((topic, data))
+# ---- Feishu group-bot sink -------------------------------------------------
+# A second, independent way to deliver the same event: POST a message card to a
+# Feishu custom-bot webhook. No Feishu app, no ntfy, no phone-side service — the
+# phone gets the notification through the Feishu client's own push channel.
+# Configured with AGENTPING_FEISHU_WEBHOOK (+ optional AGENTPING_FEISHU_SECRET).
 
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        futs = {ex.submit(_post, url, token, data, topic): topic for topic, data in payloads}
-        for fut in as_completed(futs):
-            topic = futs[fut]
-            try:
-                fut.result()
-            except Exception as e:
-                _eprint("agentping-ntfy-body: publish %s failed: %s" % (topic, e))
+FEISHU_TIMEOUT_SEC = 3.0
+FEISHU_DETAIL_MAX = 600
+# state -> (card header colour, subtitle)
+FEISHU_STYLE = {
+    "finished": ("green", "完成"),
+    "waiting": ("orange", "等待处理"),
+    "failed": ("red", "失败"),
+    "started": ("grey", "开始"),
+}
+
+
+def _feishu_sign(timestamp, secret):
+    import base64
+    import hashlib
+    import hmac
+
+    string_to_sign = "%s\n%s" % (timestamp, secret)
+    digest = hmac.new(string_to_sign.encode("utf-8"), b"", digestmod=hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("utf-8")
+
+
+def _feishu_dur(ms):
+    try:
+        ms = int(ms)
+    except (TypeError, ValueError):
+        return None
+    seconds = ms / 1000.0
+    if seconds < 60:
+        return "%.1fs" % seconds
+    minutes, rest = divmod(int(seconds), 60)
+    if minutes < 60:
+        return "%dm%02ds" % (minutes, rest)
+    hours, minutes = divmod(minutes, 60)
+    return "%dh%02dm" % (hours, minutes)
+
+
+def _feishu_card(fields, title=None):
+    """Build a message card (schema 2.0) for one event."""
+    state = fields.get("state", "finished")
+    color, label = FEISHU_STYLE.get(state, ("blue", state))
+    elements = []
+
+    meta = "   ".join(
+        part
+        for part in (
+            "**host** `%s`" % fields["host"] if fields.get("host") else "",
+            "**agent** `%s`" % fields["agent"] if fields.get("agent") else "",
+            "**session** `%s`" % fields["session"] if fields.get("session") else "",
+        )
+        if part
+    )
+    if meta:
+        elements.append({"tag": "markdown", "content": meta})
+        elements.append({"tag": "hr"})
+
+    if fields.get("task"):
+        elements.append({"tag": "markdown", "content": "**%s**" % fields["task"]})
+    if fields.get("detail"):
+        detail = _clip(fields["detail"], FEISHU_DETAIL_MAX)
+        if len(fields["detail"]) > FEISHU_DETAIL_MAX:
+            detail += " …"
+        elements.append({"tag": "markdown", "content": detail})
+    dur = _feishu_dur(fields.get("dur"))
+    if dur:
+        elements.append({"tag": "markdown", "content": "耗时 `%s`" % dur})
+    if not elements:
+        elements.append({"tag": "markdown", "content": "（无内容）"})
+
+    return {
+        "msg_type": "interactive",
+        "card": {
+            "schema": "2.0",
+            "config": {"update_multi": True},
+            "header": {
+                "title": {"tag": "plain_text", "content": title or ("agentping · %s" % state)},
+                "subtitle": {"tag": "plain_text", "content": label},
+                "template": color,
+            },
+            "body": {"direction": "vertical", "elements": elements},
+        },
+    }
+
+
+def _post_feishu(webhook, secret, body):
+    if secret:
+        ts = str(int(time.time()))
+        body = dict(body)
+        body["timestamp"] = ts
+        body["sign"] = _feishu_sign(ts, secret)
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        webhook,
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/json; charset=utf-8"},
+    )
+    kwargs = {}
+    ctx = _tls_context() if webhook.lower().startswith("https:") else None
+    if ctx is not None:
+        kwargs["context"] = ctx
+    with urllib.request.urlopen(req, timeout=FEISHU_TIMEOUT_SEC, **kwargs) as resp:
+        raw = resp.read()
+    out = json.loads(raw.decode("utf-8")) if raw else {}
+    # Feishu answers HTTP 200 for business errors; only code == 0 means delivered.
+    if out.get("code") not in (0, None):
+        raise RuntimeError("code=%s msg=%s" % (out.get("code"), out.get("msg")))
+
+
+def _sink_plan():
+    """Which sinks are usable, from env/conf. Empty list = nothing to deliver to."""
+    _load_conf_into_env()
+    url = os.environ.get("AGENTPING_URL", "").rstrip("/")
+    token = os.environ.get("AGENTPING_TOKEN", "")
+    webhook = os.environ.get("AGENTPING_FEISHU_WEBHOOK", "").strip()
+    raw = os.environ.get("AGENTPING_SINKS", "").strip()
+
+    if raw:
+        wanted = [s.strip().lower() for s in raw.split(",") if s.strip()]
+    else:
+        # No explicit choice: use whatever is configured (ntfy is the historical default).
+        wanted = []
+        if url and token:
+            wanted.append("ntfy")
+        if webhook:
+            wanted.append("feishu")
+
+    plan = []
+    for name in wanted:
+        if name == "ntfy":
+            if url and token:
+                plan.append("ntfy")
+            else:
+                _eprint("agentping-ntfy-body: sink 'ntfy' needs AGENTPING_URL + AGENTPING_TOKEN, skipped")
+        elif name == "feishu":
+            if webhook:
+                plan.append("feishu")
+            else:
+                _eprint("agentping-ntfy-body: sink 'feishu' needs AGENTPING_FEISHU_WEBHOOK, skipped")
+        else:
+            _eprint("agentping-ntfy-body: unknown sink '%s', skipped" % name)
+    return plan, url, token, webhook
+
+
+def _publish_fields(fields, tags, prio, url, token, host_topic, sinks=None):
+    if sinks is None:
+        sinks, url, token, _ = _sink_plan()
+    if not sinks:
+        _eprint("agentping-ntfy-body: no usable sink, nothing delivered")
+        return
+
+    if "ntfy" in sinks:
+        agent = fields.get("agent", "shell")
+        host = fields.get("host", "unknown")
+        state = fields.get("state", "finished")
+        msg = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+        title = "[%s] %s %s" % (host, agent, LABELS.get(state, state))
+        payloads = []
+        for topic in (host_topic, "agentping-all"):
+            body = {
+                "topic": topic,
+                "title": title,
+                "message": msg,
+                "tags": tags,
+                "priority": prio,
+                "markdown": False,
+            }
+            data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            payloads.append((topic, data))
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futs = {ex.submit(_post, url, token, data, topic): topic for topic, data in payloads}
+            for fut in as_completed(futs):
+                topic = futs[fut]
+                try:
+                    fut.result()
+                except Exception as e:
+                    _eprint("agentping-ntfy-body: publish %s failed: %s" % (topic, e))
+
+    if "feishu" in sinks:
+        webhook = os.environ.get("AGENTPING_FEISHU_WEBHOOK", "").strip()
+        secret = os.environ.get("AGENTPING_FEISHU_SECRET", "").strip() or None
+        try:
+            _post_feishu(webhook, secret, _feishu_card(fields))
+        except Exception as e:
+            _eprint("agentping-ntfy-body: publish feishu failed: %s" % e)
 
 
 def _fields_from_env():
@@ -399,7 +563,9 @@ def _fields_from_env():
 
 
 def _load_conf_into_env():
-    if os.environ.get("AGENTPING_URL") and os.environ.get("AGENTPING_TOKEN"):
+    # Conf may hold either sink (or both), so a sentinel — not "ntfy creds are set" —
+    # decides whether the file has already been read.
+    if os.environ.get("_AGENTPING_CONF_LOADED") == "1":
         return
     candidates = ["/etc/agentping.conf"]
     home = os.path.expanduser("~")
@@ -421,6 +587,7 @@ def _load_conf_into_env():
         except Exception:
             pass
         break
+    os.environ["_AGENTPING_CONF_LOADED"] = "1"
 
 
 def _resolve_creds():
@@ -456,9 +623,9 @@ def flush_pending(keyhash, sleep_sec=None):
     if sleep_sec is not None and sleep_sec > 0:
         time.sleep(sleep_sec)
 
-    url, token = _resolve_creds()
-    if not url or not token:
-        _eprint("agentping-ntfy-body: flush missing url/token")
+    sinks, url, token, _webhook = _sink_plan()
+    if not sinks:
+        _eprint("agentping-ntfy-body: flush has no usable sink")
         return 0
 
     d = _pending_dir(keyhash)
@@ -491,7 +658,7 @@ def flush_pending(keyhash, sleep_sec=None):
         # Drop pending before publish so a concurrent failed can't race a double-send.
         shutil.rmtree(d, ignore_errors=True)
 
-    _publish_fields(fields, tags, prio, url, token, host_topic)
+    _publish_fields(fields, tags, prio, url, token, host_topic, sinks)
     return 0
 
 
@@ -509,9 +676,9 @@ def gate_and_publish():
 
     _attach_dur(fields, host, session, agent)
 
-    url, token = _resolve_creds()
-    if not url or not token:
-        _eprint("agentping-ntfy-body: missing url/token")
+    sinks, url, token, _webhook = _sink_plan()
+    if not sinks:
+        _eprint("agentping-ntfy-body: no usable sink configured")
         return 0
 
     keyhash = _key_hash(host, session, agent)
@@ -520,12 +687,12 @@ def gate_and_publish():
     # failed: always immediate; cancel any pending merge for this key
     if state == "failed":
         _clear_pending(keyhash)
-        _publish_fields(fields, tags, prio, url, token, host_topic)
+        _publish_fields(fields, tags, prio, url, token, host_topic, sinks)
         return 0
 
     # Debounce disabled → immediate (same as pre-debounce behaviour)
     if sec <= 0:
-        _publish_fields(fields, tags, prio, url, token, host_topic)
+        _publish_fields(fields, tags, prio, url, token, host_topic, sinks)
         return 0
 
     # finished / waiting → debounce
@@ -534,7 +701,7 @@ def gate_and_publish():
         os.makedirs(parent, exist_ok=True)
     except Exception as e:
         _eprint("agentping-ntfy-body: cache mkdir failed: %s" % e)
-        _publish_fields(fields, tags, prio, url, token, host_topic)
+        _publish_fields(fields, tags, prio, url, token, host_topic, sinks)
         return 0
 
     d = _pending_dir(keyhash)
@@ -556,7 +723,7 @@ def gate_and_publish():
             os.makedirs(d, exist_ok=True)
         except Exception as e:
             _eprint("agentping-ntfy-body: pending mkdir failed: %s" % e)
-            _publish_fields(fields, tags, prio, url, token, host_topic)
+            _publish_fields(fields, tags, prio, url, token, host_topic, sinks)
             return 0
 
         meta = {
