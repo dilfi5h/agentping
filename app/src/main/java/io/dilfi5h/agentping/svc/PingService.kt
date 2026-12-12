@@ -47,20 +47,45 @@ class PingService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     /** Number of messages already notified one-by-one within the current connection (resume/real-time mode); the rest are merged into a summary. */
     private val resumeCount = java.util.concurrent.atomic.AtomicInteger(0)
+    /**
+     * Inbound frames waiting for [onFrame]. NtfyStream delivers on OkHttp threads; one
+     * consumer keeps DB writes ordered and makes the resume cursor (rememberNtfyId)
+     * monotonic even when a reconnect replays hundreds of messages at once.
+     */
+    private val frames = kotlinx.coroutines.channels.Channel<NtfyFrame>(kotlinx.coroutines.channels.Channel.UNLIMITED)
 
     override fun onCreate() {
         super.onCreate()
         AppLog.log("SVC", "onCreate")
         settings = SettingsStore.get(this)
         db = AppDatabase.get(this)
-        stream = NtfyStream(scope, ::onFrame, ::onConnState)
+        stream = NtfyStream(scope, { frame ->
+            if (!frames.trySend(frame).isSuccess) AppLog.log("DB", "frame queue closed, dropped id=${frame.id}")
+        }, ::onConnState)
+        scope.launch {
+            for (frame in frames) {
+                try {
+                    onFrame(frame)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AppLog.log("DB", "onFrame failed id=${frame.id}: ${e.javaClass.simpleName}: ${e.message}")
+                }
+            }
+        }
         ensureChannels(this)
         registerNetworkCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         AppLog.log("SVC", "onStartCommand action=${intent?.action ?: "null"} startId=$startId")
-        startAsForeground()
+        // A failed startForeground (Android 12+ background start, Android 15 dataSync from
+        // BOOT_COMPLETED) must not run the loop headless: there would be no notification and
+        // the platform would kill the process anyway.
+        if (!startAsForeground()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         // Idempotent: repeated starts don't stack loops; reload/refresh (config change or pull-to-refresh) cancels the old loop and restarts
         if (intent?.action == ACTION_REFRESH) sinceOverride.value = SINCE_BACKFILL
         val reload = intent?.action == ACTION_RELOAD || intent?.action == ACTION_REFRESH
@@ -98,7 +123,8 @@ class PingService : Service() {
         super.onDestroy()
     }
 
-    private fun startAsForeground() {
+    /** @return false when the platform refused the foreground start; the caller must stop. */
+    private fun startAsForeground(): Boolean = try {
         val n = NotificationCompat.Builder(this, CH_SERVICE)
             .setSmallIcon(R.drawable.ic_stat_ping)
             .setContentTitle("AgentPing running")
@@ -108,6 +134,12 @@ class PingService : Service() {
             .setContentIntent(mainIntent())
             .build()
         startForeground(NOTIF_SERVICE, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        true
+    } catch (e: Exception) {
+        // ForegroundServiceStartNotAllowedException (Android 12+ background start, Android 15
+        // dataSync from BOOT_COMPLETED) would otherwise kill the process from onStartCommand.
+        AppLog.log("SVC", "startForeground refused: ${e.javaClass.simpleName}: ${e.message}")
+        false
     }
 
     /** Main subscription loop: reconnect with exponential backoff; reset after a successful open; retry immediately when the network comes back (kick). */
@@ -348,19 +380,31 @@ class PingService : Service() {
         val connectionState = MutableStateFlow("Disconnected")
 
         fun start(ctx: Context) {
-            ctx.startForegroundService(Intent(ctx, PingService::class.java))
+            startService(ctx, Intent(ctx, PingService::class.java))
         }
 
         /** Call after a config change: cancel the old connection loop and reconnect immediately with the new config. */
         fun reload(ctx: Context) {
-            val i = Intent(ctx, PingService::class.java).setAction(ACTION_RELOAD)
-            ctx.startForegroundService(i)
+            startService(ctx, Intent(ctx, PingService::class.java).setAction(ACTION_RELOAD))
         }
 
         /** Pull-to-refresh: reconnect and replay the recent cache (since=12h) to fill in messages from before install / during the outage. */
         fun refresh(ctx: Context) {
-            val i = Intent(ctx, PingService::class.java).setAction(ACTION_REFRESH)
-            ctx.startForegroundService(i)
+            startService(ctx, Intent(ctx, PingService::class.java).setAction(ACTION_REFRESH))
+        }
+
+        /**
+         * Android 12+ refuses a foreground-service start from the background (and Android 15
+         * refuses a dataSync FGS from BOOT_COMPLETED). The refusal arrives as an exception on
+         * the caller: from a BroadcastReceiver it would kill the process, so it is logged and
+         * left alone — the next app open starts the service from the foreground.
+         */
+        private fun startService(ctx: Context, intent: Intent) {
+            try {
+                ctx.startForegroundService(intent)
+            } catch (e: Exception) {
+                AppLog.log("SVC", "startForegroundService refused: ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
 
         fun stop(ctx: Context) {
