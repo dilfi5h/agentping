@@ -81,6 +81,8 @@ By default **every configured sink is used**. Pin it with `AGENTPING_SINKS=ntfy`
 
 Setting up the bot: group → 设置 → 群机器人 → 添加机器人 → 自定义机器人 → copy the webhook. Enable **signature verification** and put the secret in `AGENTPING_FEISHU_SECRET`. On the phone, turn on 消息提醒 / 横幅 for that group, otherwise Feishu delivers it silently.
 
+Detailed bot setup, signing, card formats, limits and troubleshooting are documented in [FEISHU.md](FEISHU.md). The standalone sender is `server/feishu_send.py`; `server/agentping-feishu-forward.py` is the server-side adapter used when a central service subscribes to `agentping-all` and forwards events to Feishu.
+
 The install scripts are per-platform — **don't mix them**:
 
 | Platform | Command | Installs to |
