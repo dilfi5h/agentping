@@ -452,8 +452,9 @@ def _post_feishu(webhook, secret, body):
     with urllib.request.urlopen(req, timeout=FEISHU_TIMEOUT_SEC, **kwargs) as resp:
         raw = resp.read()
     out = json.loads(raw.decode("utf-8")) if raw else {}
-    # Feishu answers HTTP 200 for business errors; only code == 0 means delivered.
-    if out.get("code") not in (0, None):
+    # Feishu answers HTTP 200 for business errors; only an explicit code == 0
+    # means delivered. An empty/malformed success response must not be accepted.
+    if out.get("code") != 0:
         raise RuntimeError("code=%s msg=%s" % (out.get("code"), out.get("msg")))
 
 

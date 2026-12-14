@@ -34,9 +34,9 @@ spec.loader.exec_module(body)
 
 record = os.environ["AP_RECORD"]
 
-def fake_publish(fields, tags, prio, url, token, host_topic):
+def fake_publish(fields, tags, prio, url, token, host_topic, sinks=None):
     with open(record, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"fields": fields, "tags": tags, "prio": prio, "topic": host_topic}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"fields": fields, "tags": tags, "prio": prio, "topic": host_topic, "sinks": sinks}, ensure_ascii=False) + "\n")
 
 body._publish_fields = fake_publish
 # Do not detach a real sleeper during tests; the harness flushes explicitly.
@@ -205,7 +205,110 @@ ndur=$("$PY" -c "import json; print(json.load(open('$RECORD')).get('fields',{}).
 [ "$n" = "1" ] && [ "$ndur" = "None" ] && ok "finished without started has no dur" || bad "solo finished n=$n dur=$ndur"
 [ ! -d "$XDG_CACHE_HOME/agentping/started" ] && ok "finished without started did not create started dir" || bad "unexpected started dir"
 
-# --- 6) bash / python syntax ---
+# --- 6) Feishu card/signature/sink behavior (no network) ---
+if "$PY" - "$BODY" <<'PY'
+import base64
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import sys
+
+spec = importlib.util.spec_from_file_location("body", sys.argv[1])
+body = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(body)
+
+# Signature follows Feishu's unusual key=<timestamp>\\n<secret>, message=empty contract.
+ts, secret = "1700000000", "test-secret"
+expected = base64.b64encode(
+    hmac.new((ts + "\n" + secret).encode("utf-8"), b"", hashlib.sha256).digest()
+).decode("ascii")
+assert body._feishu_sign(ts, secret) == expected
+
+fields = {
+    "v": 1,
+    "agent": "opencode",
+    "host": "deb",
+    "state": "failed",
+    "task": "build release",
+    "detail": "x" * 700,
+    "session": "ses_test",
+    "dur": 93000,
+}
+card = body._feishu_card(fields)
+assert card["msg_type"] == "interactive"
+assert card["card"]["header"]["template"] == "red"
+assert card["card"]["header"]["subtitle"]["content"] == "失败"
+elements = card["card"]["body"]["elements"]
+assert any("deb" in item.get("content", "") and "opencode" in item.get("content", "") for item in elements)
+assert any("1m33s" in item.get("content", "") for item in elements)
+detail = [item["content"] for item in elements if item.get("content", "").startswith("x")][0]
+assert len(detail) == body.FEISHU_DETAIL_MAX + 2 and detail.endswith(" …")
+
+# No explicit sink list means all configured sinks; an explicit list pins it.
+saved = os.environ.copy()
+try:
+    os.environ["_AGENTPING_CONF_LOADED"] = "1"
+    os.environ["AGENTPING_URL"] = "https://ntfy.invalid"
+    os.environ["AGENTPING_TOKEN"] = "token"
+    os.environ["AGENTPING_FEISHU_WEBHOOK"] = "https://open.feishu.cn/hook/test"
+    os.environ.pop("AGENTPING_SINKS", None)
+    assert body._sink_plan()[0] == ["ntfy", "feishu"]
+    os.environ["AGENTPING_SINKS"] = "feishu"
+    assert body._sink_plan()[0] == ["feishu"]
+finally:
+    os.environ.clear()
+    os.environ.update(saved)
+
+# HTTP 200 is not enough: Feishu's JSON business code must explicitly be zero.
+class Response:
+    def __init__(self, payload):
+        self.payload = payload
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        return False
+    def read(self):
+        return json.dumps(self.payload).encode("utf-8")
+
+original_urlopen = body.urllib.request.urlopen
+try:
+    body.urllib.request.urlopen = lambda *args, **kwargs: Response({"code": 0, "msg": "success"})
+    body._post_feishu("http://feishu.invalid", secret, body._feishu_card(fields))
+    body.urllib.request.urlopen = lambda *args, **kwargs: Response({"code": 19021, "msg": "sign fail"})
+    try:
+        body._post_feishu("http://feishu.invalid", secret, body._feishu_card(fields))
+    except RuntimeError as exc:
+        assert "19021" in str(exc)
+    else:
+        raise AssertionError("Feishu business error was accepted")
+    body.urllib.request.urlopen = lambda *args, **kwargs: Response({})
+    try:
+        body._post_feishu("http://feishu.invalid", None, body._feishu_card(fields))
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("Feishu response without code was accepted")
+finally:
+    body.urllib.request.urlopen = original_urlopen
+
+# A broken ntfy publish must not prevent the independent Feishu sink.
+calls = []
+body._post = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("ntfy down"))
+body._post_feishu = lambda webhook, sign_secret, payload: calls.append((webhook, sign_secret, payload))
+os.environ["AGENTPING_FEISHU_WEBHOOK"] = "https://open.feishu.cn/hook/test"
+os.environ["AGENTPING_FEISHU_SECRET"] = secret
+body._publish_fields(fields, ["robot", "x"], 4, "https://ntfy.invalid", "token", "agentping-deb", ["ntfy", "feishu"])
+assert len(calls) == 1
+PY
+then
+  ok "Feishu card/signature/sinks/failure isolation"
+else
+  bad "Feishu card/signature/sinks/failure isolation"
+fi
+
+# --- 7) bash / python syntax ---
 bash -n ./agent-notify && ok "bash -n agent-notify" || bad "bash -n agent-notify"
 bash -n ./agent-notify.win && ok "bash -n agent-notify.win" || bad "bash -n agent-notify.win"
 "$PY" -m py_compile ./agentping-ntfy-body.py && ok "py_compile body.py" || bad "py_compile body.py"
